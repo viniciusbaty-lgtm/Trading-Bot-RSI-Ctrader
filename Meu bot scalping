@@ -1,0 +1,232 @@
+// ScalpPro - cTrader cBot (cAlgo)
+// Requisito: cTrader Automate API
+using System;
+using cAlgo.API;
+using cAlgo.API.Internals;
+using cAlgo.Indicators;
+
+namespace cAlgo.Robots
+{
+    [Robot(TimeZone = TimeZones.UTC, AccessRights = AccessRights.None)]
+    public class ScalpPro : Robot
+    {
+        // --- User Parameters ---
+        [Parameter("Volume (units)", DefaultValue = 10000)]
+        public int DefaultVolume { get; set; }
+
+        [Parameter("Risk % per Trade", DefaultValue = 1.0, MinValue = 0.1, MaxValue = 10)]
+        public double RiskPercent { get; set; }
+
+        [Parameter("EMA Fast Period", DefaultValue = 8)]
+        public int EmaFastPeriod { get; set; }
+
+        [Parameter("EMA Slow Period", DefaultValue = 21)]
+        public int EmaSlowPeriod { get; set; }
+
+        [Parameter("RSI Period", DefaultValue = 14)]
+        public int RsiPeriod { get; set; }
+
+        [Parameter("RSI Upper (overbought)", DefaultValue = 70)]
+        public int RsiUpper { get; set; }
+
+        [Parameter("RSI Lower (oversold)", DefaultValue = 30)]
+        public int RsiLower { get; set; }
+
+        [Parameter("ADX Period", DefaultValue = 14)]
+        public int AdxPeriod { get; set; }
+
+        [Parameter("ADX Threshold", DefaultValue = 20)]
+        public int AdxThreshold { get; set; }
+
+        [Parameter("ATR Period", DefaultValue = 14)]
+        public int AtrPeriod { get; set; }
+
+        [Parameter("ATR Multiplier for SL (x ATR)", DefaultValue = 1.5)]
+        public double AtrSLMultiplier { get; set; }
+
+        [Parameter("TP as multiple of SL (x)", DefaultValue = 2.0)]
+        public double TpToSlRatio { get; set; }
+
+        [Parameter("Max Spread (pips)", DefaultValue = 2)]
+        public double MaxSpreadPips { get; set; }
+
+        [Parameter("Trade Start Hour (server)", DefaultValue = 0)]
+        public int TradeStartHour { get; set; }
+
+        [Parameter("Trade End Hour (server)", DefaultValue = 23)]
+        public int TradeEndHour { get; set; }
+
+        [Parameter("Use Fixed Volume instead of Risk-based", DefaultValue = false)]
+        public bool UseFixedVolume { get; set; }
+
+        // --- Indicators ---
+        private ExponentialMovingAverage _emaFast;
+        private ExponentialMovingAverage _emaSlow;
+        private RelativeStrengthIndex _rsi;
+        private AverageDirectionalMovementIndex _adx;
+        private AverageTrueRange _atr;
+
+        protected override void OnStart()
+        {
+            _emaFast = Indicators.ExponentialMovingAverage(MarketSeries.Close, EmaFastPeriod);
+            _emaSlow = Indicators.ExponentialMovingAverage(MarketSeries.Close, EmaSlowPeriod);
+            _rsi = Indicators.RelativeStrengthIndex(MarketSeries.Close, RsiPeriod);
+            _adx = Indicators.AverageDirectionalMovementIndex(AdxPeriod);
+            _atr = Indicators.AverageTrueRange(AtrPeriod, MovingAverageType.Exponential);
+
+            Print("ScalpPro started. EMA {0}/{1}, RSI {2}, ADX {3}, ATR {4}",
+                EmaFastPeriod, EmaSlowPeriod, RsiPeriod, AdxPeriod, AtrPeriod);
+        }
+
+        protected override void OnBar()
+        {
+            // Only trade within hours
+            var hour = Server.Time.Hour;
+            if (hour < TradeStartHour || hour > TradeEndHour) return;
+
+            // Spread check
+            double spreadInPips = Symbol.Spread / Symbol.PipSize;
+            if (spreadInPips > MaxSpreadPips)
+                return;
+
+            // Require enough bars for indicators
+            if (MarketSeries.Close.Count < Math.Max(Math.Max(EmaSlowPeriod, RsiPeriod), Math.Max(AdxPeriod, AtrPeriod)) + 5)
+                return;
+
+            // Signals (on bar close)
+            bool bullish = _emaFast.Result.Last(1) > _emaSlow.Result.Last(1) && _rsi.Result.Last(1) > 50 && _rsi.Result.Last(1) < 90 && _adx.Result.Last(1) > AdxThreshold;
+            bool bearish = _emaFast.Result.Last(1) < _emaSlow.Result.Last(1) && _rsi.Result.Last(1) < 50 && _rsi.Result.Last(1) > 10 && _adx.Result.Last(1) > AdxThreshold;
+
+            // Avoid trading too close to session gaps (optional)
+            if (Symbol.Name.Contains("JPY") || Symbol.Name.Contains("JPY")) // placeholder - adjust if needed
+            {
+                // Example: you could add larger spread thresholds for JPY pairs.
+            }
+
+            // Manage existing positions
+            ManagePositions();
+
+            // Entry rules: only 1 position at a time (per symbol)
+            if (Positions.FindAll(this.Name, SymbolName).Length == 0)
+            {
+                if (bullish)
+                    EnterPosition(TradeType.Buy);
+                else if (bearish)
+                    EnterPosition(TradeType.Sell);
+            }
+        }
+
+        private void EnterPosition(TradeType tradeType)
+        {
+            double atr = _atr.Result.LastValue;
+            if (atr <= 0)
+                return;
+
+            // Calculate SL and TP in price units
+            double slDistance = AtrSLMultiplier * atr;
+            double tpDistance = TpToSlRatio * slDistance;
+            double slPrice, tpPrice;
+
+            if (tradeType == TradeType.Buy)
+            {
+                slPrice = Symbol.Bid - slDistance;
+                tpPrice = Symbol.Ask + tpDistance;
+            }
+            else
+            {
+                slPrice = Symbol.Ask + slDistance;
+                tpPrice = Symbol.Bid - tpDistance;
+            }
+
+            // Volume calculation: either fixed or risk-based
+            long volume = DefaultVolume;
+            if (!UseFixedVolume)
+            {
+                volume = CalculateVolumeByRisk(slDistance);
+                if (volume <= Symbol.VolumeInUnitsMin)
+                    volume = DefaultVolume; // fallback
+            }
+
+            // Place market order with SL/TP
+            var result = ExecuteMarketOrder(tradeType, SymbolName, volume, this.Name, slDistance, tpDistance);
+
+            if (result.IsSuccessful)
+                Print("{0} order placed. Volume: {1}, SL: {2:0.00000}, TP: {3:0.00000}", tradeType, volume, result.Position.StopLoss, result.Position.TakeProfit);
+            else
+                Print("Order failed: " + result.Error);
+        }
+
+        private long CalculateVolumeByRisk(double slInPrice)
+        {
+            // RiskPercent -> amount in account currency
+            double equity = Account.Balance; // consider using Account.Equity for real-time
+            double riskAmount = equity * (RiskPercent / 100.0);
+
+            // Value per pip in account currency:
+            // We'll compute pip value per unit: pipValuePerUnit = (Symbol.PipValue / Symbol.PipSize) ??? cTrader provides Symbol.PipValue for a standard lot
+            // Simpler approach: compute units so that riskAmount equals slDistance * units * pipValuePerUnit
+            // cTrader offers Symbol.TickValue and Symbol.PipValue (tick = smallest price change)
+            double slPips = slInPrice / Symbol.PipSize;
+            if (slPips <= 0) return DefaultVolume;
+
+            // Value per pip for 1 unit = Symbol.PipValue / Symbol.LotSize (but cTrader's PipValue is for Symbol.LotSize units)
+            // Conservative estimation: unitPipValue = Symbol.PipValue / Symbol.LotSize
+            double unitPipValue;
+            try
+            {
+                unitPipValue = Symbol.PipValue / Symbol.LotSize;
+            }
+            catch
+            {
+                unitPipValue = Symbol.TickValue / Symbol.VolumeInUnitsMin; // fallback approximate
+            }
+
+            // units = riskAmount / (slPips * unitPipValue)
+            if (unitPipValue <= 0)
+                return DefaultVolume;
+
+            double units = riskAmount / (slPips * unitPipValue);
+            // Round to nearest allowable volume step
+            long volume = Symbol.NormalizeVolumeInUnits((long)units, RoundingMode.ToNearest);
+            // enforce min/max
+            if (volume < Symbol.VolumeInUnitsMin) volume = (long)Symbol.VolumeInUnitsMin;
+            if (volume > Symbol.VolumeInUnitsMax) volume = (long)Symbol.VolumeInUnitsMax;
+            return volume;
+        }
+
+        private void ManagePositions()
+        {
+            foreach (var pos in Positions.FindAll(this.Name, SymbolName))
+            {
+                // Example simple management: move SL to breakeven when in profit > 0.5 * SL
+                double entryPrice = pos.EntryPrice;
+                double currentPrice = Symbol.Bid;
+                double sl = pos.StopLoss ?? 0;
+                if (sl == 0) continue;
+
+                double profitInPips = (pos.TradeType == TradeType.Buy) ? (Symbol.Bid - entryPrice) / Symbol.PipSize : (entryPrice - Symbol.Ask) / Symbol.PipSize;
+
+                // breakeven if profit > half the SL in pips
+                double slInPips = Math.Abs((entryPrice - sl) / Symbol.PipSize);
+                if (profitInPips > 0.5 * slInPips)
+                {
+                    // Move SL to breakeven + 1 pip
+                    double newSl = pos.TradeType == TradeType.Buy ? entryPrice + Symbol.PipSize : entryPrice - Symbol.PipSize;
+                    ModifyPosition(pos, newSl, pos.TakeProfit);
+                }
+
+                // optional: close if opposite EMA crossover occurs on bar close - already handled in OnBar by not opening new
+            }
+        }
+
+        protected override void OnError(Error error)
+        {
+            Print("Error: {0}", error);
+        }
+
+        protected override void OnStop()
+        {
+            Print("ScalpPro stopped.");
+        }
+    }
+}
